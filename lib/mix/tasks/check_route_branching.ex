@@ -126,15 +126,13 @@ defmodule Mix.Tasks.CheckRouteBranching do
       )
     end
 
-    if Enum.empty?(segments) do
-      Logger.error("segments nil")
-    else
+    if !Enum.empty?(segments) do
       output_path
       |> Path.join("out.txt")
       |> File.write!([caption, "\n", visualize_segments(segments, system_data), "\n"])
     end
 
-    if is_nil(segment_graph) or Enum.empty?(segments) do
+    if is_nil(segment_graph) do
       :error
     else
       :ok
