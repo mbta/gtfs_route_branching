@@ -8,8 +8,9 @@ defmodule Mix.Tasks.CheckRouteBranching do
 
   Use `--render-graphs` to render the stop and segment graphs with Graphviz.
 
-  Currently active alerts are applied to the diagrams. Closed stops are marked `[closed]`,
-  and shuttle or suspension connections are marked on the row where they start.
+  Use `--include-alerts` apply active alerts to the diagrams. Closed stops are
+  marked `[closed]`, and shuttle or suspension connections are marked on the
+  row where they start.
   """
 
   use Mix.Task
@@ -25,9 +26,12 @@ defmodule Mix.Tasks.CheckRouteBranching do
   @impl Mix.Task
   def run(args) do
     {opts, args} =
-      OptionParser.parse!(args, strict: [save_graphs: :boolean, render_graphs: :boolean])
+      OptionParser.parse!(args,
+        strict: [save_graphs: :boolean, render_graphs: :boolean, include_alerts: :boolean]
+      )
 
     save_graphs? = Keyword.get(opts, :save_graphs, false)
+    include_alerts? = Keyword.get(opts, :include_alerts, false)
 
     render_graphs? =
       if Keyword.get(opts, :render_graphs, false) do
@@ -62,7 +66,15 @@ defmodule Mix.Tasks.CheckRouteBranching do
       routes_directions
       |> Enum.map(fn {route_id, direction} ->
         route = routes[route_id]
-        run_single_case(route, direction, system_data, save_graphs?, render_graphs?)
+
+        run_single_case(
+          route,
+          direction,
+          system_data,
+          save_graphs?,
+          render_graphs?,
+          include_alerts?
+        )
       end)
       |> tap(&IO.puts("Checked route branching across #{length(&1)} routes and directions"))
       |> then(&(:error in &1))
@@ -72,7 +84,14 @@ defmodule Mix.Tasks.CheckRouteBranching do
     end
   end
 
-  defp run_single_case(route, direction, system_data, save_graphs?, render_graphs?) do
+  defp run_single_case(
+         route,
+         direction,
+         system_data,
+         save_graphs?,
+         render_graphs?,
+         include_alerts?
+       ) do
     caption =
       "#{route_label(route)} (#{route.id}) #{Enum.at(route.direction_names, direction)} (#{direction}) to #{Enum.at(route.direction_destinations, direction)}"
 
@@ -99,7 +118,11 @@ defmodule Mix.Tasks.CheckRouteBranching do
     end
 
     segments =
-      Segment.apply_alerts(segments, alerts_for_route(system_data.alerts, route.id, direction))
+      if include_alerts? do
+        Segment.apply_alerts(segments, alerts_for_route(system_data.alerts, route.id, direction))
+      else
+        segments
+      end
 
     output_path = Path.join(["route-branching", route.id, "#{direction}"])
     File.mkdir_p!(output_path)
