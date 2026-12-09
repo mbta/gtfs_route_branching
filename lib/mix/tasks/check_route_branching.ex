@@ -4,6 +4,8 @@ defmodule Mix.Tasks.CheckRouteBranching do
 
   Filter to a handful of routes and directions with `mix check_route_branching 33 Boat-F1:1 350:0`.
 
+  Use `Green` to preview the Green-B, Green-C, Green-D, and Green-E routes together.
+
   Use `--save-graphs` to also save the stop and segment graphs as Graphviz .dot files.
 
   Use `--render-graphs` to render the stop and segment graphs with Graphviz.
@@ -22,6 +24,8 @@ defmodule Mix.Tasks.CheckRouteBranching do
   alias GTFSRouteBranching.Segment.StickConnection
   alias GTFSRouteBranching.SegmentGraph
   alias GTFSRouteBranching.StopGraph
+
+  @green_branch_ids ~w(Green-B Green-C Green-D Green-E)
 
   @impl Mix.Task
   def run(args) do
@@ -98,10 +102,15 @@ defmodule Mix.Tasks.CheckRouteBranching do
     %{data: stops} =
       fetch_api(
         url: "/stops",
-        params: ["filter[route]": route.id, "filter[direction_id]": direction, "fields[stop]": ""]
+        params: [
+          "filter[route]": route.id |> route_ids() |> Enum.join(","),
+          "filter[direction_id]": direction,
+          "fields[stop]": ""
+        ]
       )
 
     stop_ids = stops |> Enum.map(fn stop -> stop.id end)
+    system_data = prepare_system_data_for_route(system_data, route.id)
 
     {us, {stop_graph, segment_graph, segments}} =
       :timer.tc(fn ->
@@ -185,7 +194,55 @@ defmodule Mix.Tasks.CheckRouteBranching do
       stops: Map.new(stop_list, &{&1.id, &1}),
       alerts: fetch_alerts()
     }
+    |> add_green_route()
   end
+
+  defp add_green_route(%{routes: routes} = system_data) do
+    case Enum.find_value(@green_branch_ids, &routes[&1]) do
+      nil ->
+        system_data
+
+      base_route ->
+        green = %{
+          base_route
+          | id: "Green",
+            long_name: "Green Line",
+            short_name: "Green",
+            direction_destinations: green_destinations(routes)
+        }
+
+        %{system_data | routes: Map.put(routes, green.id, green)}
+    end
+  end
+
+  defp green_destinations(routes) do
+    for direction <- 0..1 do
+      @green_branch_ids
+      |> Enum.map(&routes[&1])
+      |> Enum.reject(&is_nil/1)
+      |> Enum.map(&Enum.at(&1.direction_destinations, direction))
+      |> Enum.uniq()
+      |> Enum.join(", ")
+    end
+  end
+
+  defp prepare_system_data_for_route(%{route_patterns: patterns} = system_data, "Green") do
+    patterns =
+      Map.new(patterns, fn {id, pattern} ->
+        if pattern.route_id in @green_branch_ids do
+          {id, %{pattern | route_id: "Green"}}
+        else
+          {id, pattern}
+        end
+      end)
+
+    %{system_data | route_patterns: patterns}
+  end
+
+  defp prepare_system_data_for_route(system_data, _route_id), do: system_data
+
+  defp route_ids("Green"), do: @green_branch_ids
+  defp route_ids(route_id), do: [route_id]
 
   @alert_effects %{
     "SUSPENSION" => :suspension,
@@ -220,10 +277,12 @@ defmodule Mix.Tasks.CheckRouteBranching do
 
   # The library matches only stop IDs, so limit each alert to entities for this route and direction.
   defp alerts_for_route(alerts, route_id, direction_id) do
+    route_ids = [nil | route_ids(route_id)]
+
     for alert <- alerts,
         entities =
           Enum.filter(alert.informed_entities, fn entity ->
-            entity.route in [nil, route_id] and entity.direction_id in [nil, direction_id]
+            entity.route in route_ids and entity.direction_id in [nil, direction_id]
           end),
         entities != [] do
       %{alert | informed_entities: entities}
