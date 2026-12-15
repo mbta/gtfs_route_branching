@@ -2,6 +2,13 @@ defmodule GTFSRouteBranching.Factory do
   @moduledoc false
   use ExMachina
 
+  def line_factory do
+    %{
+      id: Uniq.UUID.uuid7(),
+      long_name: "Silver Line SL4/SL5"
+    }
+  end
+
   def route_factory do
     %{
       id: Uniq.UUID.uuid7(),

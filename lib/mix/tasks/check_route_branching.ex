@@ -1,8 +1,9 @@
 defmodule Mix.Tasks.CheckRouteBranching do
   @moduledoc """
-  Previews the `GTFSRouteBranching` logic, rendering diagrams for all non-trivial routes.
+  Previews the `GTFSRouteBranching` logic, rendering diagrams for all routes and some lines by default.
 
   Filter to a handful of routes and directions with `mix check_route_branching 33 Boat-F1:1 350:0`.
+  Accepts line IDs as well as route IDs.
 
   Use `--save-graphs` to also save the stop and segment graphs as Graphviz .dot files.
 
@@ -22,6 +23,8 @@ defmodule Mix.Tasks.CheckRouteBranching do
   alias GTFSRouteBranching.Segment.StickConnection
   alias GTFSRouteBranching.SegmentGraph
   alias GTFSRouteBranching.StopGraph
+
+  @default_lines ["line-Green", "line-SLWaterfront", "line-SLWashington"]
 
   @impl Mix.Task
   def run(args) do
@@ -46,29 +49,31 @@ defmodule Mix.Tasks.CheckRouteBranching do
       end
 
     system_data = fetch_system_data()
-    {%{routes: routes}, system_data} = Map.split(system_data, [:routes])
+    {%{lines: lines, routes: routes}, system_data} = Map.split(system_data, [:lines, :routes])
 
     routes_directions =
-      routes |> Map.keys() |> Enum.sort() |> Enum.flat_map(&[{&1, 0}, {&1, 1}])
+      (Map.keys(routes) ++ Map.keys(lines)) |> Enum.sort() |> Enum.flat_map(&[{&1, 0}, {&1, 1}])
 
     routes_directions =
       if args != [] do
-        Enum.filter(routes_directions, fn {route_id, direction_id} ->
-          route_id in args or "#{route_id}:#{direction_id}" in args
+        Enum.filter(routes_directions, fn {line_or_route_id, direction_id} ->
+          line_or_route_id in args or "#{line_or_route_id}:#{direction_id}" in args
         end)
       else
-        Enum.reject(routes_directions, fn {route_id, _} ->
-          String.starts_with?(route_id, "Shuttle")
+        Enum.reject(routes_directions, fn {line_or_route_id, _} ->
+          String.starts_with?(line_or_route_id, "Shuttle") or
+            (String.starts_with?(line_or_route_id, "line-") and
+               line_or_route_id not in @default_lines)
         end)
       end
 
     serious_issue =
       routes_directions
-      |> Enum.map(fn {route_id, direction} ->
-        route = routes[route_id]
+      |> Enum.map(fn {line_or_route_id, direction} ->
+        line_or_route = get_line_or_route(lines, routes, line_or_route_id)
 
         run_single_case(
-          route,
+          line_or_route,
           direction,
           system_data,
           save_graphs?,
@@ -85,20 +90,50 @@ defmodule Mix.Tasks.CheckRouteBranching do
   end
 
   defp run_single_case(
-         route,
+         line_or_route,
          direction,
          system_data,
          save_graphs?,
          render_graphs?,
          include_alerts?
        ) do
+    {line_or_route_id, route_ids} = expand_ids(line_or_route)
+
     caption =
-      "#{route_label(route)} (#{route.id}) #{Enum.at(route.direction_names, direction)} (#{direction}) to #{Enum.at(route.direction_destinations, direction)}"
+      case line_or_route do
+        {line, routes} ->
+          label = line.long_name
+          ids = Enum.map_join(routes, ", ", & &1.id)
+
+          names =
+            routes
+            |> Enum.map(&Enum.at(&1.direction_names, direction))
+            |> Enum.uniq()
+            |> Enum.join(", ")
+
+          destinations =
+            routes
+            |> Enum.map(&Enum.at(&1.direction_destinations, direction))
+            |> Enum.uniq()
+            |> Enum.join(", ")
+
+          "#{label} (#{line.id}: #{ids}) #{names} (#{direction}) to #{destinations}"
+
+        route ->
+          label = route_label(route)
+          name = Enum.at(route.direction_names, direction)
+          destination = Enum.at(route.direction_destinations, direction)
+          "#{label} (#{route.id}) #{name} (#{direction}) to #{destination}"
+      end
 
     %{data: stops} =
       fetch_api(
         url: "/stops",
-        params: ["filter[route]": route.id, "filter[direction_id]": direction, "fields[stop]": ""]
+        params: [
+          "filter[route]": Enum.join(route_ids, ","),
+          "filter[direction_id]": direction,
+          "fields[stop]": ""
+        ]
       )
 
     stop_ids = stops |> Enum.map(fn stop -> stop.id end)
@@ -106,7 +141,7 @@ defmodule Mix.Tasks.CheckRouteBranching do
     {us, {stop_graph, segment_graph, segments}} =
       :timer.tc(fn ->
         GTFSRouteBranching.calculate(
-          route,
+          line_or_route,
           direction,
           stop_ids,
           system_data
@@ -119,12 +154,15 @@ defmodule Mix.Tasks.CheckRouteBranching do
 
     segments =
       if include_alerts? do
-        Segment.apply_alerts(segments, alerts_for_route(system_data.alerts, route.id, direction))
+        Segment.apply_alerts(
+          segments,
+          alerts_for_routes(system_data.alerts, route_ids, direction)
+        )
       else
         segments
       end
 
-    output_path = Path.join(["route-branching", route.id, "#{direction}"])
+    output_path = Path.join(["route-branching", line_or_route_id, "#{direction}"])
     File.mkdir_p!(output_path)
 
     stop_graph
@@ -135,7 +173,7 @@ defmodule Mix.Tasks.CheckRouteBranching do
       render_graphs?
     )
 
-    segment_names = GTFSRouteBranching.get_name_candidates(route, direction)
+    segment_names = GTFSRouteBranching.get_name_candidates(line_or_route, direction)
 
     if is_nil(segment_graph) do
       Logger.error("segment_graph nil")
@@ -166,11 +204,12 @@ defmodule Mix.Tasks.CheckRouteBranching do
     %{data: stop_list} =
       fetch_api(url: "/stops", params: ["filter[location_type]": "0,1", "fields[stop]": "name"])
 
-    %{data: route_pattern_list, included: %{route: route_list, trip: trip_list}} =
+    %{data: route_pattern_list, included: %{line: line_list, route: route_list, trip: trip_list}} =
       fetch_api(
         url: "/route_patterns",
         params: [
-          include: "route,representative_trip.stops",
+          include: "route.line,representative_trip.stops",
+          "fields[line]": "long_name",
           "fields[route]": "direction_names,direction_destinations,short_name,long_name,type",
           "fields[route_pattern]": "direction_id,typicality",
           "fields[stop]": "",
@@ -179,6 +218,7 @@ defmodule Mix.Tasks.CheckRouteBranching do
       )
 
     %{
+      lines: Map.new(line_list, &{&1.id, &1}),
       routes: Map.new(route_list, &{&1.id, &1}),
       route_patterns: Map.new(route_pattern_list, &{&1.id, &1}),
       representative_trips: Map.new(trip_list, &{&1.id, &1}),
@@ -219,16 +259,38 @@ defmodule Mix.Tasks.CheckRouteBranching do
   end
 
   # The library matches only stop IDs, so limit each alert to entities for this route and direction.
-  defp alerts_for_route(alerts, route_id, direction_id) do
+  defp alerts_for_routes(alerts, route_ids, direction_id) do
     for alert <- alerts,
         entities =
           Enum.filter(alert.informed_entities, fn entity ->
-            entity.route in [nil, route_id] and entity.direction_id in [nil, direction_id]
+            entity.route in [nil | route_ids] and entity.direction_id in [nil, direction_id]
           end),
         entities != [] do
       %{alert | informed_entities: entities}
     end
   end
+
+  defp get_line_or_route(lines, routes, line_or_route_id) do
+    case Map.fetch(lines, line_or_route_id) do
+      {:ok, line} ->
+        routes =
+          routes
+          |> Map.values()
+          |> Enum.filter(
+            &(&1.line_id == line_or_route_id and not String.starts_with?(&1.id, "Shuttle"))
+          )
+          |> Enum.sort_by(& &1.id)
+
+        {line, routes}
+
+      :error ->
+        routes[line_or_route_id]
+    end
+  end
+
+  defp expand_ids(line_or_route)
+  defp expand_ids({line, routes}), do: {line.id, Enum.map(routes, & &1.id)}
+  defp expand_ids(route), do: {route.id, [route.id]}
 
   defp fetch_api(opts) do
     response =
