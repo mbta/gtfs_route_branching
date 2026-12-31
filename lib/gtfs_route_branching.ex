@@ -32,6 +32,12 @@ defmodule GTFSRouteBranching do
 
   # dialyzer will complain about extra keys in these maps
   # unless we specifically allow them with optional(atom()) => term()
+  @type line_id :: String.t()
+  @type line :: %{
+          optional(atom()) => term(),
+          id: line_id(),
+          long_name: String.t()
+        }
   @type route_id :: String.t()
   @type route :: %{
           optional(atom()) => term(),
@@ -40,6 +46,7 @@ defmodule GTFSRouteBranching do
           type: :light_rail | :heavy_rail | :commuter_rail | :bus | :ferry,
           long_name: String.t()
         }
+  @type line_or_route :: {line(), [route()]} | route()
   @type route_pattern_id :: String.t()
   @type route_pattern :: %{
           optional(atom()) => term(),
@@ -80,24 +87,26 @@ defmodule GTFSRouteBranching do
   Canon stop IDs come from the V3 API, which defines several workarounds and exceptions
   that would be impractical to replicate here.
   """
-  @spec calculate(route(), 0 | 1, [stop_id()], system_data()) ::
+  @spec calculate(line_or_route(), 0 | 1, [stop_id()], system_data()) ::
           {StopGraph.t(), SegmentGraph.t() | nil, [Segment.t()]}
   def calculate(
-        route,
+        line_or_route,
         direction_id,
         canon_stop_ids,
         system_data
       ) do
-    context = %{route_id: route.id, direction_id: direction_id}
+    route_ids = route_ids(line_or_route)
+
+    context = context(line_or_route, direction_id)
 
     patterns =
       system_data.route_patterns
       |> Map.filter(fn {_, pattern} ->
-        pattern.route_id == route.id and pattern.direction_id == direction_id
+        pattern.route_id in route_ids and pattern.direction_id == direction_id
       end)
       |> Map.values()
 
-    segment_name_candidates = get_name_candidates(route, direction_id)
+    segment_name_candidates = get_name_candidates(line_or_route, direction_id)
 
     stop_disambiguation =
       StopDisambiguation.build(
@@ -138,6 +147,23 @@ defmodule GTFSRouteBranching do
     segments = segments || Segment.get_fallback(canon_stop_ids)
 
     {stop_graph, segment_graph, segments}
+  end
+
+  defp context(line_or_route, direction_id) do
+    line_or_route_context =
+      case line_or_route do
+        {%{id: line_id}, _routes} -> %{line_id: line_id}
+        %{id: route_id} -> %{route_id: route_id}
+      end
+
+    Map.put(line_or_route_context, :direction_id, direction_id)
+  end
+
+  defp route_ids(line_or_route) do
+    case line_or_route do
+      {_line, routes} -> Enum.map(routes, & &1.id)
+      %{id: route_id} -> [route_id]
+    end
   end
 
   @spec unpeel_result({:ok, result} | {:error, String.t()}, map()) :: result | nil
@@ -208,6 +234,12 @@ defmodule GTFSRouteBranching do
 
   Branch names are only calculated for subway and commuter rail routes, because they are much less useful on ferry (where branches only have one or two stops) and bus (where service patterns may vary widely).
   """
+  def get_name_candidates(line_or_route, direction_id)
+
+  def get_name_candidates({_line, routes}, direction_id) do
+    Enum.flat_map(routes, &get_name_candidates(&1, direction_id))
+  end
+
   def get_name_candidates(route, direction_id) do
     if route.type in [:light_rail, :heavy_rail, :commuter_rail] do
       branching_route_regex = ~r"^([\w\s]+)/([\w\s]+) Line$"

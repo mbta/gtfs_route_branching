@@ -551,6 +551,164 @@ defmodule GTFSRouteBranchingTest do
                  ]
     end
 
+    test "grouped line works" do
+      sl_washington = build(:line, long_name: "Silver Line SL4/SL5")
+      sl4 = build(:route)
+      sl5 = build(:route)
+      sl4_stops = build_list(2, :stop)
+      sl5_stops = build_list(2, :stop)
+      trunk = build_list(10, :stop)
+      sl4_outbound_trip = build(:trip, stop_ids: Enum.map(sl4_stops ++ trunk, & &1.id))
+      sl5_outbound_trip = build(:trip, stop_ids: Enum.map(sl5_stops ++ trunk, & &1.id))
+
+      sl4_outbound_pattern =
+        build(:route_pattern,
+          route_id: sl4.id,
+          typicality: :typical,
+          representative_trip_id: sl4_outbound_trip.id
+        )
+
+      sl5_outbound_pattern =
+        build(:route_pattern,
+          route_id: sl5.id,
+          typicality: :typical,
+          representative_trip_id: sl5_outbound_trip.id
+        )
+
+      {_, _, segments} =
+        GTFSRouteBranching.calculate(
+          {sl_washington, [sl4, sl5]},
+          0,
+          Enum.map(sl4_stops ++ sl5_stops ++ trunk, & &1.id),
+          %{
+            route_patterns: to_system_data_map([sl4_outbound_pattern, sl5_outbound_pattern]),
+            representative_trips: to_system_data_map([sl4_outbound_trip, sl5_outbound_trip]),
+            stops: to_system_data_map(sl4_stops ++ sl5_stops ++ trunk)
+          }
+        )
+
+      sl4_skipping_sl5 = %StickConnection{
+        from_stop: Enum.at(sl4_stops, -1).id,
+        to_stop: Enum.at(trunk, 0).id,
+        from_lane: :left,
+        to_lane: :left,
+        from_vpos: :top,
+        to_vpos: :bottom
+      }
+
+      # the order in which the incoming connections are declared is apparently not deterministic
+      segments =
+        update_in(
+          segments,
+          [Access.at!(2), Access.key!(:stops), Access.at!(0), Access.key!(:connections)],
+          &Enum.sort/1
+        )
+
+      assert segments == [
+               %Segment{
+                 stops: [
+                   %BranchStop{
+                     stop_id: Enum.at(sl4_stops, 0).id,
+                     stop_lane: :left,
+                     connections:
+                       forward(nil, Enum.at(sl4_stops, 0).id, Enum.at(sl4_stops, 1).id, :left)
+                   },
+                   %BranchStop{
+                     stop_id: Enum.at(sl4_stops, 1).id,
+                     stop_lane: :left,
+                     connections:
+                       forward(Enum.at(sl4_stops, 0).id, Enum.at(sl4_stops, 1).id, nil, :left) ++
+                         [
+                           %StickConnection{
+                             from_stop: Enum.at(sl4_stops, -1).id,
+                             to_stop: Enum.at(trunk, 0).id,
+                             from_lane: :left,
+                             to_lane: :left,
+                             from_vpos: :center,
+                             to_vpos: :bottom
+                           }
+                         ]
+                   }
+                 ],
+                 typical?: true
+               },
+               %Segment{
+                 stops: [
+                   %BranchStop{
+                     stop_id: Enum.at(sl5_stops, 0).id,
+                     stop_lane: :right,
+                     connections:
+                       forward(nil, Enum.at(sl5_stops, 0).id, Enum.at(sl5_stops, 1).id, :right) ++
+                         [sl4_skipping_sl5]
+                   },
+                   %BranchStop{
+                     stop_id: Enum.at(sl5_stops, 1).id,
+                     stop_lane: :right,
+                     connections:
+                       forward(Enum.at(sl5_stops, 0).id, Enum.at(sl5_stops, 1).id, nil, :right) ++
+                         [
+                           %StickConnection{
+                             from_stop: Enum.at(sl5_stops, -1).id,
+                             to_stop: Enum.at(trunk, 0).id,
+                             from_lane: :right,
+                             to_lane: :right,
+                             from_vpos: :center,
+                             to_vpos: :bottom
+                           },
+                           sl4_skipping_sl5
+                         ]
+                   }
+                 ],
+                 typical?: true
+               },
+               %Segment{
+                 stops:
+                   [
+                     %BranchStop{
+                       stop_id: Enum.at(trunk, 0).id,
+                       stop_lane: :center,
+                       connections:
+                         Enum.sort(
+                           [
+                             %StickConnection{
+                               from_stop: Enum.at(sl4_stops, -1).id,
+                               to_stop: Enum.at(trunk, 0).id,
+                               from_lane: :left,
+                               to_lane: :center,
+                               from_vpos: :top,
+                               to_vpos: :center
+                             },
+                             %StickConnection{
+                               from_stop: Enum.at(sl5_stops, -1).id,
+                               to_stop: Enum.at(trunk, 0).id,
+                               from_lane: :right,
+                               to_lane: :center,
+                               from_vpos: :top,
+                               to_vpos: :center
+                             }
+                           ] ++ forward(nil, Enum.at(trunk, 0).id, Enum.at(trunk, 1).id, :center)
+                         )
+                     }
+                   ] ++
+                     Enum.map(
+                       1..(length(trunk) - 1),
+                       &%BranchStop{
+                         stop_id: Enum.at(trunk, &1).id,
+                         stop_lane: :center,
+                         connections:
+                           forward(
+                             Enum.at(trunk, &1 - 1).id,
+                             Enum.at(trunk, &1).id,
+                             Enum.at(trunk, &1 + 1, %{id: nil}).id,
+                             :center
+                           )
+                       }
+                     ),
+                 typical?: true
+               }
+             ]
+    end
+
     test "fallback works" do
       # simplest failure case is four branches
       route = build(:route)
